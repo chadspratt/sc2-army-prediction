@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bottato-army-dataset"
+version = "0.1.0"
+description = "Offline scouting and replay pairing for enemy army prediction"
+requires-python = ">=3.11"
+dependencies = ["s2protocol>=5.0.17.98745.0", "mpyq>=0.2.5"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+army-dataset = "army_dataset:main"
+
+[tool.setuptools]
+py-modules = ["army_dataset"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
