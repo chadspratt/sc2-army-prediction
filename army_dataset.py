@@ -10,10 +10,15 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 import math
 from pathlib import Path
+from pathlib import PurePosixPath
 import re
+import shutil
 import sqlite3
+import struct
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Iterable, Iterator
+from zipfile import BadZipFile, ZipFile
 
 
 SCHEMA_VERSION = 1
@@ -377,6 +382,7 @@ def _json(value: object) -> str:
 def import_pair(
     replay: Replay, scouting_path: Path, output: Path, observer_player_id: int,
     source_match_id: str | None = None,
+    *, replay_source: Path | None = None, scouting_source: str | None = None,
 ) -> dict[str, object]:
     scouting_path = scouting_path.resolve(strict=True)
     output = output.resolve()
@@ -425,9 +431,18 @@ def import_pair(
             ).fetchone()
             if existing and existing[0] != scouting_sha:
                 raise ValueError("This perspective already has different scouting data")
+            if existing and replay_source is not None:
+                db.execute("UPDATE games SET replay_path=? WHERE replay_sha256=?", (
+                    str(replay_source), replay.sha256,
+                ))
+            if existing and scouting_source is not None:
+                db.execute("""UPDATE perspectives SET scouting_path=?
+                    WHERE replay_sha256=? AND observer_player_id=?""", (
+                    scouting_source, replay.sha256, observer_player_id,
+                ))
             if not existing:
                 db.execute("INSERT OR IGNORE INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
-                    replay.sha256, str(replay.path), source_match_id, replay.base_build,
+                    replay.sha256, str(replay_source or replay.path), source_match_id, replay.base_build,
                     replay.release, replay.duration_loops, replay.map_name,
                     _json([asdict(p) for p in replay.players]), replay.decoder_version,
                 ))
@@ -437,7 +452,7 @@ def import_pair(
                     feature_columns_json, importer_version
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
                     replay.sha256, observer_player_id, enemy.player_id, enemy.race,
-                    scouting_sha, str(scouting_path), f"scouting_{enemy.race}",
+                    scouting_sha, scouting_source or str(scouting_path), f"scouting_{enemy.race}",
                     _json(sorted(samples[0].counts)), IMPORTER_VERSION,
                 ))
                 db.executemany("""INSERT INTO samples (
@@ -456,6 +471,89 @@ def import_pair(
     }
 
 
+def _process_download(folder: Path, processed: Path, output: Path) -> dict[str, object]:
+    from s2protocol.decoders import CorruptedError, TruncatedError
+
+    if folder.is_symlink():
+        raise ValueError(f"Match directory must not be a symlink: {folder}")
+    destination = processed / folder.name
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"Processed destination already exists: {destination}")
+    if output.is_relative_to(folder) or output.is_relative_to(destination):
+        raise ValueError("Dataset must not be inside a match directory")
+
+    metadata = json.loads((folder / "match.json").read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict):
+        raise ValueError("Match metadata must be a JSON object")
+    if (
+        _integer(metadata.get("match_id")) != int(folder.name)
+        or metadata.get("bot_name") != "BotTato"
+        or metadata.get("opponent_race") != "protoss"
+        or metadata.get("replay_file") != "replay.SC2Replay"
+        or metadata.get("logs_file") != "BotTato_logs.zip"
+    ):
+        raise ValueError("Match metadata does not match the downloaded Protoss game")
+    try:
+        replay = read_replay(folder / "replay.SC2Replay")
+    except (AttributeError, struct.error, CorruptedError, TruncatedError) as error:
+        raise ValueError(f"Cannot decode replay: {error}") from error
+    observers = [player for player in replay.players if player.name == metadata["bot_name"]]
+    if len(observers) != 1:
+        raise ValueError("Replay does not contain exactly one BotTato player")
+    observer = observers[0]
+    enemies = [player for player in replay.players if player.player_id != observer.player_id]
+    if len(enemies) != 1 or enemies[0].race != "protoss" or enemies[0].name != metadata.get("opponent_name"):
+        raise ValueError("Replay opponent does not match the Protoss match metadata")
+
+    archive_path = folder / "BotTato_logs.zip"
+    with ZipFile(archive_path) as archive, TemporaryDirectory(prefix="army-scouting-") as temp:
+        entries = [
+            entry for entry in archive.infolist()
+            if not entry.is_dir()
+            and PurePosixPath(entry.filename.replace("\\", "/")).name.lower() == "match_data.db"
+        ]
+        if len(entries) != 1:
+            raise ValueError(f"Expected exactly one match_data.db in logs, found {len(entries)}")
+        entry = entries[0]
+        if entry.flag_bits & 1:
+            raise ValueError("Encrypted scouting databases are not supported")
+        wal_name = entry.filename + "-wal"
+        if any(item.filename == wal_name and item.file_size for item in archive.infolist()):
+            raise ValueError("Scouting DB has a nonempty WAL in the log archive")
+        scouting = Path(temp) / "match_data.db"
+        with archive.open(entry) as source, scouting.open("xb") as target:
+            shutil.copyfileobj(source, target, length=1024 * 1024)
+        result = import_pair(
+            replay, scouting, output, observer.player_id, folder.name,
+            replay_source=destination / "replay.SC2Replay",
+            scouting_source=f"{destination / 'BotTato_logs.zip'}!/{entry.filename}",
+        )
+    processed.mkdir(parents=True, exist_ok=True)
+    folder.rename(destination)
+    return {"match_id": folder.name, "status": result["status"], "samples": result["samples"],
+            "processed_path": str(destination)}
+
+
+def process_downloads(downloads: Path, processed: Path, output: Path) -> dict[str, object]:
+    downloads = downloads.resolve(strict=True)
+    processed = processed.resolve()
+    output = output.resolve()
+    if not downloads.is_dir():
+        raise ValueError(f"Downloads path is not a directory: {downloads}")
+    if downloads == processed or downloads.is_relative_to(processed) or processed.is_relative_to(downloads):
+        raise ValueError("Downloads and processed directories must not overlap")
+    results = []
+    errors = []
+    for folder in sorted(downloads.iterdir(), key=lambda path: path.name):
+        if not folder.name.isdecimal() or not (folder.is_dir() or folder.is_symlink()):
+            continue
+        try:
+            results.append(_process_download(folder, processed, output))
+        except (ValueError, OSError, sqlite3.Error, ImportError, BadZipFile, NotImplementedError) as error:
+            errors.append({"match_id": folder.name, "error": str(error)})
+    return {"processed": results, "errors": errors}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -468,10 +566,16 @@ def main() -> None:
     ingest.add_argument("--observer-player-id", type=int, required=True,
                         help="Replay player ID of the bot that wrote the scouting DB")
     ingest.add_argument("--source-match-id", help="Optional AI Arena match ID for provenance")
+    batch = commands.add_parser("process-downloads", help="Import downloaded matches and archive their folders")
+    batch.add_argument("--downloads", type=Path, default=Path("downloads"))
+    batch.add_argument("--processed", type=Path, default=Path("processed"))
+    batch.add_argument("--output", type=Path, default=Path("training.sqlite3"))
     args = parser.parse_args()
     try:
-        replay = read_replay(args.replay)
-        if args.command == "inspect":
+        if args.command == "process-downloads":
+            result = process_downloads(args.downloads, args.processed, args.output)
+        elif args.command == "inspect":
+            replay = read_replay(args.replay)
             result = {
                 "players": [asdict(p) for p in replay.players], "release": replay.release,
                 "duration_seconds": replay.duration_loops / LOOPS_PER_SECOND,
@@ -480,6 +584,7 @@ def main() -> None:
                 "lifecycle_events": dict(Counter(e.kind for e in replay.events)),
             }
         else:
+            replay = read_replay(args.replay)
             result = import_pair(
                 replay, args.scouting_db, args.output, args.observer_player_id,
                 args.source_match_id,
@@ -487,6 +592,8 @@ def main() -> None:
     except (ValueError, OSError, sqlite3.Error, ImportError) as error:
         parser.exit(2, f"army-dataset: {error}\n")
     print(json.dumps(result, indent=2))
+    if args.command == "process-downloads" and result["errors"]:
+        parser.exit(2)
 
 
 if __name__ == "__main__":

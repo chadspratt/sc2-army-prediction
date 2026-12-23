@@ -3,11 +3,13 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from zipfile import ZipFile
 
 import pytest
 
 from army_dataset import (
-    Event, Player, Replay, TARGET_TYPES, import_pair, read_replay, read_scouting, reconstruct,
+    Event, Player, Replay, TARGET_TYPES, import_pair, process_downloads,
+    read_replay, read_scouting, reconstruct,
 )
 
 
@@ -228,3 +230,193 @@ def test_real_aiarena_pair_decodes_without_map_cache_and_imports_exact_samples(t
         assert {unit: count for unit, count in final.items() if count} == {
             "observer": 2, "stalker": 37, "tempest": 10, "warpprism": 1,
         }
+
+
+def create_download(downloads, match_id, scouting, entries=("match_data.db",)):
+    folder = downloads / str(match_id)
+    folder.mkdir(parents=True)
+    (folder / "replay.SC2Replay").write_bytes(f"replay {match_id}".encode())
+    (folder / "match.json").write_text(json.dumps({
+        "match_id": match_id, "bot_name": "BotTato", "opponent_name": "Enemy",
+        "opponent_race": "protoss", "replay_file": "replay.SC2Replay",
+        "logs_file": "BotTato_logs.zip",
+    }), encoding="utf-8")
+    with ZipFile(folder / "BotTato_logs.zip", "w") as archive:
+        for entry in entries:
+            archive.write(scouting, entry)
+    return folder
+
+
+def use_synthetic_replays(monkeypatch, replay):
+    def read(path):
+        return replace(replay, path=path.resolve(), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    monkeypatch.setattr("army_dataset.read_replay", read)
+
+
+def test_batch_imports_multiple_matches_and_moves_complete_folders(pair, monkeypatch, tmp_path):
+    replay, scouting, output = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    create_download(downloads, 11, scouting, ("nested/match_data.db",))
+    create_download(downloads, 12, scouting)
+    (downloads / ".download-state.json").write_text("{}")
+    result = process_downloads(downloads, processed, output)
+    assert result["errors"] == []
+    assert [(item["match_id"], item["samples"]) for item in result["processed"]] == [("11", 2), ("12", 2)]
+    assert sorted(path.name for path in downloads.iterdir()) == [".download-state.json"]
+    assert (processed / "11" / "replay.SC2Replay").is_file()
+    assert (processed / "12" / "BotTato_logs.zip").is_file()
+    with sqlite3.connect(output) as db:
+        assert db.execute("SELECT COUNT(*) FROM games").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM samples").fetchone() == (4,)
+        rows = db.execute("""SELECT games.source_match_id, games.replay_path,
+                             perspectives.scouting_path FROM games
+                             JOIN perspectives USING (replay_sha256)
+                             ORDER BY games.source_match_id""").fetchall()
+    assert rows[0] == ("11", str(processed / "11" / "replay.SC2Replay"),
+                       f"{processed / '11' / 'BotTato_logs.zip'}!/nested/match_data.db")
+    assert Path(rows[0][1]).is_file()
+    assert process_downloads(downloads, processed, output) == {"processed": [], "errors": []}
+
+
+def test_batch_reports_bad_archive_and_continues_other_matches(pair, monkeypatch, tmp_path):
+    replay, scouting, output = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    bad = create_download(downloads, 11, scouting, ("a/match_data.db", "b/match_data.db"))
+    create_download(downloads, 12, scouting)
+    result = process_downloads(downloads, processed, output)
+    assert [item["match_id"] for item in result["processed"]] == ["12"]
+    assert result["errors"][0]["match_id"] == "11"
+    assert "exactly one" in result["errors"][0]["error"]
+    assert bad.exists()
+    assert not (processed / "11").exists()
+    with sqlite3.connect(output) as db:
+        assert db.execute("SELECT source_match_id FROM games").fetchall() == [("12",)]
+
+
+def test_batch_reports_truncated_replay_and_continues(pair, monkeypatch, tmp_path):
+    replay, scouting, output = pair
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    bad = create_download(downloads, 11, scouting)
+    (bad / "replay.SC2Replay").write_bytes(b"MPQ\x1b")
+    create_download(downloads, 12, scouting)
+    def read(path):
+        if path.parent.name == "11":
+            return read_replay(path)
+        return replace(replay, path=path.resolve())
+    monkeypatch.setattr("army_dataset.read_replay", read)
+    result = process_downloads(downloads, processed, output)
+    assert "Cannot decode replay" in result["errors"][0]["error"]
+    assert [item["match_id"] for item in result["processed"]] == ["12"]
+    assert bad.exists()
+
+
+@pytest.mark.parametrize("entries,message", [
+    (("other.db",), "exactly one"),
+    (("match_data.db", "match_data.db-wal"), "nonempty WAL"),
+])
+def test_batch_rejects_missing_db_or_uncheckpointed_wal(pair, monkeypatch, tmp_path, entries, message):
+    replay, scouting, output = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    folder = create_download(downloads, 11, scouting, entries)
+    result = process_downloads(downloads, processed, output)
+    assert message in result["errors"][0]["error"]
+    assert folder.is_dir()
+    assert not output.exists()
+
+
+def test_batch_extracts_db_without_writing_other_zip_paths(pair, monkeypatch, tmp_path):
+    replay, scouting, output = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    folder = create_download(downloads, 11, scouting, ("../../match_data.db",))
+    with ZipFile(folder / "BotTato_logs.zip", "a") as archive:
+        archive.writestr("../../escaped.txt", "do not extract")
+    result = process_downloads(downloads, processed, output)
+    assert result["errors"] == []
+    assert not (tmp_path / "escaped.txt").exists()
+    assert (processed / "11").exists()
+
+
+def test_batch_rejects_mismatched_metadata_and_processed_collision(pair, monkeypatch, tmp_path):
+    replay, scouting, output = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    bad = create_download(downloads, 11, scouting)
+    metadata = json.loads((bad / "match.json").read_text())
+    metadata["opponent_name"] = "Not the replay opponent"
+    (bad / "match.json").write_text(json.dumps(metadata))
+    create_download(downloads, 12, scouting)
+    (processed / "12").mkdir(parents=True)
+    result = process_downloads(downloads, processed, output)
+    assert len(result["errors"]) == 2
+    assert "opponent does not match" in result["errors"][0]["error"]
+    assert "already exists" in result["errors"][1]["error"]
+    assert (downloads / "11").exists() and (downloads / "12").exists()
+    assert not output.exists()
+
+
+def test_move_failure_leaves_imported_data_and_source_for_idempotent_retry(pair, monkeypatch, tmp_path):
+    replay, scouting, output = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    folder = create_download(downloads, 11, scouting)
+    original_rename = Path.rename
+
+    def fail_rename(path, target):
+        if path == folder:
+            raise OSError("move failed")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    first = process_downloads(downloads, processed, output)
+    assert "move failed" in first["errors"][0]["error"]
+    assert folder.is_dir()
+    with sqlite3.connect(output) as db:
+        assert db.execute("SELECT COUNT(*) FROM samples").fetchone() == (2,)
+    monkeypatch.setattr(Path, "rename", original_rename)
+    second = process_downloads(downloads, processed, output)
+    assert second["processed"][0]["status"] == "already_imported"
+    assert (processed / "11").is_dir() and not folder.exists()
+    with sqlite3.connect(output) as db:
+        assert db.execute("SELECT COUNT(*) FROM samples").fetchone() == (2,)
+
+
+def test_existing_manual_import_updates_provenance_after_batch_move(pair, monkeypatch, tmp_path):
+    replay, scouting, output = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    folder = create_download(downloads, 11, scouting)
+    downloaded_replay = replace(
+        replay, path=folder / "replay.SC2Replay",
+        sha256=hashlib.sha256((folder / "replay.SC2Replay").read_bytes()).hexdigest(),
+    )
+    import_pair(downloaded_replay, scouting, output, 1, "11")
+    result = process_downloads(downloads, processed, output)
+    assert result["processed"][0]["status"] == "already_imported"
+    with sqlite3.connect(output) as db:
+        replay_path, scouting_path = db.execute(
+            "SELECT replay_path, scouting_path FROM games JOIN perspectives USING (replay_sha256)"
+        ).fetchone()
+    assert replay_path == str(processed / "11" / "replay.SC2Replay")
+    assert scouting_path == f"{processed / '11' / 'BotTato_logs.zip'}!/match_data.db"
+
+
+def test_batch_rejects_overlapping_directories(tmp_path):
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    with pytest.raises(ValueError, match="must not overlap"):
+        process_downloads(downloads, downloads / "processed", tmp_path / "output.db")
+
+
+def test_batch_does_not_move_directory_containing_dataset(pair, monkeypatch, tmp_path):
+    replay, scouting, _ = pair
+    use_synthetic_replays(monkeypatch, replay)
+    downloads, processed = tmp_path / "downloads", tmp_path / "processed"
+    folder = create_download(downloads, 11, scouting)
+    result = process_downloads(downloads, processed, folder / "training.sqlite3")
+    assert "must not be inside a match directory" in result["errors"][0]["error"]
+    assert folder.is_dir()

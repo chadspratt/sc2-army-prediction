@@ -14,9 +14,10 @@ test = ["pytest>=8,<10"]
 
 [project.scripts]
 army-dataset = "army_dataset:main"
+army-download-latest = "download_latest:main"
 
 [tool.setuptools]
-py-modules = ["army_dataset"]
+py-modules = ["army_dataset", "download_latest"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

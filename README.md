@@ -2,7 +2,8 @@
 
 Offline phase of the scouting-to-army prediction pipeline. This project is
 independent of BotTato's runtime dependencies and does not change bot behavior.
-No StarCraft II installation, GPU, database server, or API credentials are needed.
+No StarCraft II installation, GPU, or database server is needed. The offline
+importer needs no credentials; the downloader uses your AI Arena API token.
 
 ## Current scope: Protoss
 
@@ -15,6 +16,117 @@ The replay importer retains its shared cross-race catalog and lifecycle handling
 so existing datasets remain compatible. That is a storage detail, not a plan to
 train one combined model. The first training pipeline will select perspectives
 with `enemy_race = 'protoss'` and save a Protoss-specific feature/target catalog.
+
+## Update the dataset
+
+After the setup below, run both stages with:
+
+```powershell
+& .\.venv\Scripts\python.exe .\update_dataset.py
+```
+
+The script uses the project directory as its working directory, downloads new
+Protoss matches, and then imports all available downloads. It still attempts the
+import if downloading fails, so already-downloaded games can be processed. It
+reports failures from either stage and exits nonzero. See the sections below for
+token setup, checkpoint behavior, and individual commands.
+
+## Download new Protoss matches
+
+After the setup below, put your AI Arena API token in `.aiarena-token` in the
+project directory. The file should contain only the token. It is gitignored;
+keep it private and do not share or commit it.
+
+Run this from the project directory in PowerShell:
+
+```powershell
+& .\.venv\Scripts\python.exe -m download_latest
+```
+
+The installed `army-download-latest` command does the same thing. Use
+`--output C:\path\to\downloads` to choose a different parent directory.
+The token file is looked up in the current working directory. Alternatively,
+set `AIARENA_API_TOKEN` in the environment; a nonempty environment variable
+takes precedence over the file. The token is never a command-line argument.
+If a token has been exposed, regenerate it on AI Arena.
+
+The script uses the documented [GraphQL API](https://aiarena.net/developers/) at
+`https://aiarena.net/graphql/` to authenticate, resolve the exact BotTato name,
+and filter matches against opponents registered as Protoss (`P`). Random-race
+bots are not included. On the first run for an output directory, it downloads
+only the most recently **started** completed match, with match ID as a
+tie-breaker. If there are no completed matches, it starts tracking from that run.
+This first run does not backfill historical matches.
+
+Later runs download all completed Protoss matches started since the checkpoint.
+They also check matches that were in progress or whose files were unavailable
+on previous runs. Matches still in progress remain pending; missing files and
+other per-match failures are reported, retried on the next run, and cause a
+nonzero exit after the script attempts the other matches. Existing complete,
+matching downloads in `downloads` or `processed` are skipped; invalid match
+directories are reported and never overwritten. Use `--processed` with the
+downloader if the batch importer uses a non-default processed directory. The
+API results are paginated.
+
+The checkpoint is saved in `downloads\.download-state.json` (or in the
+directory specified by `--output`). Each output directory has its own checkpoint.
+It stores the last run time and the earliest start time that must be checked
+again. On the first run the scan starts at the selected match's start time, so
+the second run may also pick up matches started between that match and the
+first run. After an interrupted run, the previous checkpoint and completed
+match folders allow a safe retry. Keep the checkpoint with the downloads:
+deleting it causes the next run to behave like a first run again.
+
+For each downloaded match, it saves:
+
+```text
+downloads\<match_id>\
+    replay.SC2Replay
+    BotTato_logs.zip
+    match.json
+```
+
+`match.json` records both bot identities, match/participation IDs, timestamps,
+and filenames so the pair can be traced to its source. Temporary signed URL
+parameters are not stored. The replay URL comes from GraphQL; BotTato's log ZIP
+comes from the permission-checked binary download endpoint at
+`/api/match-participations/<participation_id>/match-log/`.
+Only the bot owner's logs are requested, not the opponent's or arena-client logs.
+Authorization is sent only to AI Arena, never to its storage host or redirects.
+
+Both downloads are staged before the completed match folder appears. The script
+checks the replay header, ZIP structure, and advertised download lengths.
+Existing match directories are never overwritten. Missing/delayed/removed files,
+permission failures, GraphQL errors, and malformed downloads are reported.
+The checkpoint cannot recover a match that AI Arena didn't expose as started
+until after the script advanced past its start time.
+
+The default download directory and ZIPs are gitignored. The ZIP is retained as
+downloaded; the separate batch importer below extracts the scouting database.
+Scheduled polling and historical backfill are outside the downloader's scope.
+
+## Import downloaded matches
+
+After downloading, process all numeric match directories:
+
+```powershell
+& .\.venv\Scripts\python.exe -m army_dataset process-downloads
+```
+
+By default this imports into `training.sqlite3` and moves successfully processed
+match folders from `downloads` to `processed`. Use `--downloads`, `--processed`,
+and `--output` to override those paths. Downloads and processed directories must
+be separate and on the same filesystem; the move is a rename. The downloader
+checkpoint stays in `downloads`.
+
+The importer selects the single `match_data.db` in BotTato's log ZIP, extracts
+only that file to temporary storage, and checks replay players and race against
+the match metadata. It records the processed replay path and ZIP member path as
+provenance. It refuses ambiguous databases, nonempty SQLite WAL files in the
+ZIP, and existing processed destinations. Each game is committed before moving
+its folder. Failures are reported per match with a nonzero exit, leave that
+folder in `downloads`, and do not stop other games. If a move fails after an
+import, the next run reuses the already-imported data and retries the move.
 
 ## Setup and sample import
 
@@ -158,15 +270,10 @@ access or concurrent ingestion justifies it.
    more Protoss pairs, especially warp-ins, archon merges, loaded units, and
    hallucinations. Defer Terran and Zerg model work.
    Add match metadata and zero-observation logging in a separate bot change.
-2. **Collector:** authenticate via an environment variable, never a committed
-   token. AI Arena's public source exposes `/api/matches/` with a `bot` filter,
-   `/api/results/`, and
-   `/api/match-participations/{id}/match-log/` with download permission checks.
-   Verify deployed response fields and replay URLs using authorized access
-   before implementation; an unauthenticated request returned HTTP 403 here.
-   Follow pagination, retain a per-match download/import manifest, retry delayed
-   logs/results, download atomically, and extract only the intended SQLite file.
-   Do not rely solely on a maximum match ID: older matches can finish later.
+2. **Extend collection:** the downloader tracks new Protoss games and retries
+   delayed logs/results; the batch importer extracts their scouting databases.
+   Later, add historical backfill and an import manifest. Do not rely solely on a
+   maximum match ID: older matches can start/finish later.
 3. **Protoss training:** first compare observed-count and time-only baselines
    against a small tree-based count regressor for Protoss enemies. Include game time
    as a feature. Preserve original feature schema and use only information
