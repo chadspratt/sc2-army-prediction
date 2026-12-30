@@ -20,6 +20,8 @@ from types import ModuleType
 from typing import Iterable, Iterator
 from zipfile import BadZipFile, ZipFile
 
+from fs_retry import rename_with_retry
+
 
 SCHEMA_VERSION = 1
 IMPORTER_VERSION = "0.1.0"
@@ -79,7 +81,7 @@ NON_ARMY_TYPES = set((
     "infestorterran infestorterranburrowed infestorterranegg "
     "changeling changelingzealot changelingmarine changelingmarineshield "
     "changelingzergling changelingzerglingwings autoturret pointdefensedrone "
-    "kd8charge parasiticbombdummy forcefield "
+    "kd8charge parasiticbombdummy forcefield oraclestasistrap "
     "beaconarmy beacondefend beaconattack beaconharass beaconidle beaconauto "
     "beacondetect beaconscout beaconclaim beaconexpand beaconrally beaconcustom1 "
     "beaconcustom2 beaconcustom3 beaconcustom4"
@@ -529,7 +531,7 @@ def _process_download(folder: Path, processed: Path, output: Path) -> dict[str, 
             scouting_source=f"{destination / 'BotTato_logs.zip'}!/{entry.filename}",
         )
     processed.mkdir(parents=True, exist_ok=True)
-    folder.rename(destination)
+    rename_with_retry(folder, destination)
     return {"match_id": folder.name, "status": result["status"], "samples": result["samples"],
             "processed_path": str(destination)}
 

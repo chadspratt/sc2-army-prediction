@@ -15,6 +15,8 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import is_zipfile
 
+from fs_retry import rename_with_retry
+
 
 ORIGIN = "https://aiarena.net"
 BOT_QUERY = """
@@ -341,7 +343,7 @@ def download_match(client: ArenaClient, bot: Bot, match: Match, output: Path) ->
             "replay_source": _unsigned_url(match.replay_url), "logs_source": logs_url,
         }
         (staging / "match.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        staging.rename(destination)
+        rename_with_retry(staging, destination)
     return destination
 
 

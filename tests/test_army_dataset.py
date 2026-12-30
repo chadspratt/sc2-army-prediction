@@ -91,6 +91,12 @@ def test_morphs_count_one_physical_unit_and_exclude_cocoons():
     ]
 
 
+def test_stasis_ward_is_not_counted_as_army():
+    events = [event(0, "Born", unit_type="oraclestasistrap", controller=2)]
+    snapshot, = reconstruct(events, [0], 2)
+    assert not any(snapshot.values())
+
+
 @pytest.mark.parametrize("events,message", [
     ([event(0, "Done")], "unknown unit"),
     ([event(0, "Born", unit_type="newcombatunit", controller=2)], "Unclassified enemy type"),
